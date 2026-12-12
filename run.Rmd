@@ -1,0 +1,411 @@
+---
+title: "The Age Gap in U.S. Voter Turnout"
+subtitle: "Replication analysis for the STATS 506 final project"
+author: "Li Wang"
+output:
+  html_document:
+    toc: true
+    code_folding: hide
+    mathjax: null
+---
+
+This notebook compares the turnout gap between citizens ages 18–29 and those 65 and older in the 2012 and 2016 presidential elections and the 2014 and 2018 midterms. It reproduces the main table and figure and writes the underlying estimates to `results/`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, error = FALSE)
+```
+
+## Data and analysis sample
+
+The cleaned CPS file contains one row per adult respondent. The analysis uses civilian citizens with complete covariates, positive survey weights, and known registration and voting outcomes.
+
+```{r sample-definition}
+analysis_sample <- function(raw) {
+  keep <- with(raw, study_sample & covariates_complete & weight > 0 &
+                    analysis_main & analysis_registration)
+  vars <- c("year", "presidential", "age", "age_group", "education", "sex",
+            "race_ethnicity", "region", "state_fips", "naturalized", "weight",
+            "registered_or_voted", "voted")
+  d <- raw[which(keep), vars]
+  d$registered <- d$registered_or_voted
+  d$education <- relevel(d$education, "High_school")
+  d$year2016 <- as.integer(d$year == 2016)
+  d$year2018 <- as.integer(d$year == 2018)
+  d$cluster <- paste(d$year, d$state_fips, sep = "_")
+  d$age_capped <- pmin(d$age, 79)
+  d$top_age <- factor(ifelse(d$age < 80, "18-79", ifelse(d$age == 80, "80-84", "85+")),
+                      levels = c("18-79", "80-84", "85+"))
+  stopifnot(!anyNA(d), all(d$voted <= d$registered), all(d$weight > 0))
+  d
+}
+```
+
+```{r load-data}
+data_file <- "cps_adults_core.rds"
+if (!file.exists(data_file) && file.exists("cps_adults_core(2).rds")) {
+  data_file <- "cps_adults_core(2).rds"
+}
+raw <- readRDS(data_file)
+d <- analysis_sample(raw)
+rm(raw)
+message("Analysis sample: ", format(nrow(d), big.mark = ","), " adult citizens")
+variables <- c("age_group", "education", "sex", "race_ethnicity", "region")
+keys <- c(variables, "year", "presidential", "year2016", "year2018")
+clusters <- sort(unique(d$cluster))
+formula <- rate ~ presidential * (age_group + education + sex + race_ethnicity + region) +
+  year2016 + year2018
+```
+
+The analysis includes **`r format(nrow(d), big.mark = ",")`** citizens, of whom **`r format(sum(d$registered), big.mark = ",")`** were registered.
+
+## Weighted models and age-gap estimates
+
+Each model uses the CPS survey weights. Standard errors cluster respondents by state and election year. Standardized predictions use the same demographic distribution for both election types.
+
+```{r weighted-logit}
+design_matrix <- function(fit, data) {
+  model.matrix(delete.response(terms(fit)), data, contrasts.arg = fit$contrasts)
+}
+
+fit_logit <- function(d, formula, keys, outcome, clusters) {
+  counts <- cbind(w = d$weight, yes = d$weight * d[[outcome]])
+  cells <- aggregate(counts, d[keys], sum)
+  cells$rate <- cells$yes / cells$w
+  cells$weight <- cells$w / mean(d$weight)
+  fit <- glm(formula, data = cells, weights = weight, family = quasibinomial(),
+             control = glm.control(epsilon = 1e-10))
+  stopifnot(fit$converged, !anyNA(coef(fit)))
+
+  x <- design_matrix(fit, d)
+  p <- plogis(drop(x %*% coef(fit)))
+  w <- d$weight / mean(d$weight)
+  bread <- solve(crossprod(x, x * (w * p * (1 - p))))
+  scores <- rowsum(x * (w * (d[[outcome]] - p)), d$cluster)
+  g <- nrow(scores)
+  n <- nrow(d)
+  correction <- sqrt(g / (g - 1) * (n - 1) / (n - ncol(x)))
+  influence <- matrix(0, length(clusters), ncol(x), dimnames = list(clusters, colnames(x)))
+  influence[rownames(scores), ] <- scores %*% bread * correction
+  list(fit = fit, influence = influence)
+}
+```
+
+```{r standardization}
+reference_population <- function(d, variables) {
+  aggregate(weight ~ ., d[c(variables, "weight")], sum)
+}
+
+scenario <- function(pop, presidential, age_group = NULL) {
+  if (!is.null(age_group)) pop$age_group[] <- age_group
+  years <- if (presidential == 1) c(2012, 2016) else c(2014, 2018)
+  d <- pop[rep(seq_len(nrow(pop)), 2), , drop = FALSE]
+  year <- rep(years, each = nrow(pop))
+  d$presidential <- presidential
+  d$year2016 <- as.integer(year == 2016)
+  d$year2018 <- as.integer(year == 2018)
+  d$weight <- d$weight / sum(d$weight)
+  d
+}
+
+prediction <- function(model, d) {
+  x <- design_matrix(model$fit, d)
+  p <- plogis(drop(x %*% coef(model$fit)))
+  list(p = p, gradient = x * (p * (1 - p)))
+}
+
+# First element: estimate; remaining elements: influence by cluster.
+weighted_estimate <- function(p, gradient, influence, w) {
+  c(estimate = sum(p * w), drop(influence %*% crossprod(gradient, w)))
+}
+
+standardized <- function(model, d) {
+  z <- prediction(model, d)
+  weighted_estimate(z$p, z$gradient, model$influence, d$weight)
+}
+
+summarize_estimate <- function(z, scale = 100) {
+  estimate <- unname(z[1]) * scale
+  se <- sqrt(sum(z[-1]^2)) * scale
+  df <- length(z) - 2
+  error <- qt(.975, df) * se
+  data.frame(estimate, se, low = estimate - error, high = estimate + error,
+             p = 2 * pt(-abs(estimate / se), df))
+}
+
+joint_test <- function(beta, influence) {
+  k <- length(beta)
+  df <- nrow(influence) - 1
+  F_stat <- drop(crossprod(beta, solve(crossprod(influence), beta))) / k
+  data.frame(df1 = k, df2 = df, F_stat, p = pf(F_stat, k, df, lower.tail = FALSE))
+}
+```
+
+The two-stage model separates registration from voting among registered citizens. It switches the younger group’s registration and conditional voting probabilities to the older group’s values in both possible orders, then averages each stage’s contribution.
+
+```{r decomposition}
+age_estimates <- function(models, pop, presidential) {
+  age_groups <- c(young = "18-29", older = "65+")
+  scenarios <- lapply(age_groups, function(age) scenario(pop, presidential, age))
+  result <- list()
+  for (measure in names(models)) {
+    model <- models[[measure]]
+    rates <- lapply(scenarios, function(d) standardized(model, d))
+    rates$gap <- rates$older - rates$young
+    result[paste(measure, names(rates), sep = "_")] <- rates
+  }
+
+  # Counterfactuals: switch registration and post-registration voting in both orders.
+  reg <- lapply(scenarios, function(d) prediction(models$registration, d))
+  post <- lapply(scenarios, function(d) prediction(models$post, d))
+  joint_influence <- cbind(models$registration$influence, models$post$influence)
+  product <- function(r, t) {
+    gradient <- cbind(r$gradient * t$p, t$gradient * r$p)
+    weighted_estimate(r$p * t$p, gradient, joint_influence, scenarios$young$weight)
+  }
+  young <- product(reg$young, post$young)
+  older <- product(reg$older, post$older)
+  only_reg <- product(reg$older, post$young)
+  only_post <- product(reg$young, post$older)
+  reg_contribution <- ((only_reg - young) + (older - only_post)) / 2
+  post_contribution <- ((only_post - young) + (older - only_reg)) / 2
+  stopifnot(max(abs(older - young - reg_contribution - post_contribution)) < 1e-10)
+  c(result, list(product_young = young, product_older = older, only_reg = only_reg,
+                 only_post = only_post, product_gap = older - young,
+                 reg_contribution = reg_contribution, post_contribution = post_contribution))
+}
+```
+
+```{r composition}
+composition_effect <- function(model, d, variables, presidential) {
+  young <- reference_population(d[d$age_group == "18-29", ], variables)
+  older <- reference_population(d[d$age_group == "65+", ], variables)
+  difference <- function(age) {
+    standardized(model, scenario(older, presidential, age)) -
+      standardized(model, scenario(young, presidential, age))
+  }
+  summarize_estimate((difference("18-29") + difference("65+")) / 2)
+}
+```
+
+```{r intervals}
+estimate_rows <- function(groups) {
+  rows <- list()
+  for (group in names(groups)) {
+    for (period in names(groups[[group]])) {
+      estimates <- groups[[group]][[period]]
+      for (measure in names(estimates)) {
+        rows[[length(rows) + 1L]] <- data.frame(group, measure, period,
+                                               summarize_estimate(estimates[[measure]]))
+      }
+    }
+  }
+  do.call(rbind, rows)
+}
+
+coefficient_rows <- function(model, group, stage) {
+  beta <- coef(model$fit)
+  rows <- lapply(seq_along(beta), function(i) {
+    summarize_estimate(c(beta[i], model$influence[, i]), scale = 1)
+  })
+  data.frame(group, stage, term = names(beta), do.call(rbind, rows), row.names = NULL)
+}
+```
+
+## Election and citizenship comparisons
+
+Models are fitted for the full sample, citizens at birth, and naturalized citizens. The contrasts below measure how much the age gap changes from midterm to presidential elections within each group.
+
+```{r fit-models}
+population <- reference_population(d, variables)
+samples <- list(all = seq_len(nrow(d)), birth = which(d$naturalized == 0),
+                naturalized = which(d$naturalized == 1))
+groups <- coefficients <- age_terms <- tests <- list()
+for (group in names(samples)) {
+  message("Fitting turnout and registration models: ", group)
+  sample <- d[samples[[group]], ]
+  models <- list(
+    turnout = fit_logit(sample, formula, keys, "voted", clusters),
+    registration = fit_logit(sample, formula, keys, "registered", clusters),
+    post = fit_logit(sample[sample$registered == 1, ], formula, keys, "voted", clusters)
+  )
+  coefficients[[group]] <- do.call(rbind, lapply(names(models), function(stage) {
+    coefficient_rows(models[[stage]], group, stage)
+  }))
+  main <- models$turnout
+  index <- grep("^presidential:age_group", names(coef(main$fit)))
+  age_terms[[group]] <- list(beta = coef(main$fit)[index], influence = main$influence[, index])
+  tests[[group]] <- joint_test(age_terms[[group]]$beta, age_terms[[group]]$influence)
+
+  # 3. Standardize predictions and decompose the age gap ----
+  mid <- age_estimates(models, population, 0)
+  pres <- age_estimates(models, population, 1)
+  groups[[group]] <- list(midterm = mid, presidential = pres, change = Map(`-`, pres, mid))
+  if (group == "all") {
+    composition <- do.call(rbind, lapply(0:1, function(p) {
+      data.frame(period = c("midterm", "presidential")[p + 1],
+                 composition_effect(main, d, variables, p))
+    }))
+  }
+}
+```
+
+```{r citizenship-contrasts}
+groups$naturalized_minus_birth <- Map(function(nat, birth) Map(`-`, nat, birth),
+                                       groups$naturalized, groups$birth)
+nat <- age_terms$naturalized
+birth <- age_terms$birth
+tests$naturalized_minus_birth <- joint_test(nat$beta - birth$beta, nat$influence - birth$influence)
+tests <- data.frame(group = names(tests), do.call(rbind, tests), row.names = NULL)
+estimates <- estimate_rows(groups)
+```
+
+## Table 1. Turnout gaps by election type
+
+The age gap is turnout among citizens 65 and older minus turnout among citizens ages 18–29. Change is the presidential estimate minus the midterm estimate. The final column gives the 95% confidence interval for that change.
+
+```{r table-definition}
+table_one <- function(estimates) {
+  rows <- data.frame(
+    panel = rep(c("A", "B", "C"), each = 3),
+    label = c("Ages 18-29 (%)", "Ages 65 and older (%)", "Age gap",
+              "Registration contribution", "Voting after registration contribution", "Total age gap",
+              "Citizens at birth", "Naturalized citizens", "Naturalized minus citizens at birth"),
+    group = c(rep("all", 6), "birth", "naturalized", "naturalized_minus_birth"),
+    measure = c("turnout_young", "turnout_older", "turnout_gap", "reg_contribution",
+                "post_contribution", "product_gap", rep("turnout_gap", 3))
+  )
+  key <- paste(rows$group, rows$measure)
+  pick <- function(period) {
+    data <- estimates[estimates$period == period, ]
+    data[match(key, paste(data$group, data$measure)), ]
+  }
+  change <- pick("change")
+  data.frame(rows[c("panel", "label")], midterm = pick("midterm")$estimate,
+             presidential = pick("presidential")$estimate, change = change$estimate,
+             lower_95 = change$low, upper_95 = change$high, p_change = change$p)
+}
+```
+
+```{r show-table}
+main_table <- table_one(estimates)
+display_table <- data.frame(
+  Panel = main_table$panel,
+  Measure = main_table$label,
+  Midterm = sprintf("%.2f", main_table$midterm),
+  Presidential = sprintf("%.2f", main_table$presidential),
+  Change = sprintf("%.2f", main_table$change),
+  "95% CI for change" = sprintf("[%.2f, %.2f]", main_table$lower_95, main_table$upper_95),
+  check.names = FALSE
+)
+knitr::kable(display_table, align = c("l", "l", "r", "r", "r", "r"))
+```
+
+## Figure 1. Predicted turnout by age and election type
+
+A natural cubic spline estimates turnout from ages 18 to 79, with knots at 30, 45, and 60. The model treats the top-coded age categories separately. Shaded areas show pointwise 95% confidence intervals.
+
+```{r spline-predictions}
+age_curve <- function(model, pop, top_levels) {
+  rows <- lapply(18:79, function(age) {
+    value <- lapply(0:1, function(presidential) {
+      d <- scenario(pop, presidential)
+      d$age_capped <- age
+      d$top_age <- factor("18-79", levels = top_levels)
+      standardized(model, d)
+    })
+    values <- list(midterm = value[[1]], presidential = value[[2]],
+                   presidential_minus_midterm = value[[2]] - value[[1]])
+    data.frame(age, quantity = names(values),
+               do.call(rbind, lapply(values, summarize_estimate)), row.names = NULL)
+  })
+  do.call(rbind, rows)
+}
+```
+
+```{r fit-spline}
+message("Fitting the natural cubic age spline")
+spline_formula <- rate ~ presidential * (splines::ns(age_capped, knots = c(30, 45, 60),
+    Boundary.knots = c(18, 79)) + top_age + education + sex + race_ethnicity + region) +
+  year2016 + year2018
+spline <- fit_logit(d, spline_formula, c("age_capped", "top_age", keys[-1]), "voted", clusters)
+curve <- age_curve(spline, reference_population(d, variables[-1]), levels(d$top_age))
+coefficients$spline <- coefficient_rows(spline, "all", "turnout_age_spline")
+```
+
+```{r plot-definition}
+plot_age_curve <- function(curve, file = NULL) {
+  if (!is.null(file)) {
+    pdf(file, width = 7, height = 3.3, useDingbats = FALSE)
+    on.exit(dev.off())
+  }
+  par(mar = c(3.2, 3.7, .6, 5.8), mgp = c(2.1, .55, 0), tcl = -.22,
+      family = "serif", xaxs = "i", yaxs = "i", las = 1)
+  plot(NA, xlim = c(18, 79), ylim = c(30, 90), axes = FALSE, xlab = "Age (years)",
+       ylab = "Predicted turnout (%)")
+  ticks <- seq(30, 90, 10)
+  abline(h = ticks, col = "grey90")
+  axis(1, at = c(18, 25, 35, 45, 55, 65, 75, 79), cex.axis = .85)
+  axis(2, at = ticks, cex.axis = .85)
+  draw <- function(type, label, color, fill, line_type) {
+    d <- curve[curve$quantity == type, ]
+    polygon(c(d$age, rev(d$age)), c(d$low, rev(d$high)), col = fill, border = NA)
+    lines(d$age, d$estimate, col = color, lty = line_type, lwd = 2)
+    text(79, tail(d$estimate, 1), label, pos = 4, xpd = NA, col = color, cex = .9)
+  }
+  draw("presidential", "Presidential", "#22323b", "#d8e0e3", 1)
+  draw("midterm", "Midterm", "#725239", "#ece3da", 2)
+}
+```
+
+```{r show-figure, fig.width=7, fig.height=3.3, dpi=144, fig.alt="Predicted turnout by age, with separate curves for presidential and midterm elections."}
+plot_age_curve(curve)
+```
+
+## Replication files
+
+The CSV files retain the unrounded estimates, confidence intervals and tests. A separate PDF of Figure 1 and the R session information are saved alongside them.
+
+```{r descriptive-statistics}
+yearly_description <- function(d) {
+  rows <- lapply(split(d, d$year), function(data) {
+    young <- data$age_group == "18-29"
+    data.frame(year = data$year[1], n = nrow(data), registered = sum(data$registered),
+               voted = sum(data$voted), young_share_citizens_pct = 100 * weighted.mean(young, data$weight),
+               young_share_voters_pct = 100 * weighted.mean(young, data$weight * data$voted))
+  })
+  do.call(rbind, rows)
+}
+
+text_results <- function(d, groups, curve) {
+  mid <- groups$all$midterm
+  change <- groups$all$change
+  ages <- curve[curve$quantity == "presidential_minus_midterm" & curve$age %in% c(25, 45, 65), ]
+  data.frame(
+    quantity = c("Analysis sample", "Registered sample", "Citizens at birth", "Naturalized citizens",
+                 "Naturalized citizens ages 18-29", "Midterm registration gain if switched first",
+                 "Midterm registration gain if switched second", "Post-registration share of narrowing",
+                 paste("Presidential minus midterm turnout at age", ages$age)),
+    unit = c(rep("persons", 5), rep("percentage points", 2), "percent", rep("percentage points", 3)),
+    value = c(nrow(d), sum(d$registered), sum(d$naturalized == 0), sum(d$naturalized == 1),
+              sum(d$naturalized == 1 & d$age_group == "18-29"),
+              100 * (mid$only_reg[1] - mid$product_young[1]),
+              100 * (mid$product_older[1] - mid$only_post[1]),
+              100 * change$post_contribution[1] / change$product_gap[1], ages$estimate),
+    row.names = NULL
+  )
+}
+```
+
+```{r export-results}
+output <- "results"
+dir.create(output, showWarnings = FALSE)
+tables <- list(table1 = main_table, age_curve = curve, estimates = estimates,
+               composition = composition, interaction_tests = tests, sample_by_year = yearly_description(d),
+               text_results = text_results(d, groups, curve), coefficients = do.call(rbind, coefficients))
+for (name in names(tables)) {
+  write.csv(tables[[name]], file.path(output, paste0(name, ".csv")), row.names = FALSE)
+}
+plot_age_curve(curve, file.path(output, "figure1.pdf"))
+writeLines(capture.output(sessionInfo()), file.path(output, "sessionInfo.txt"))
+message("Done. Table 1 and Figure 1 are in ", output)
+```
